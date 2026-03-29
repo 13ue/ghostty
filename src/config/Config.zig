@@ -1412,8 +1412,6 @@ scrollbar: Scrollbar = .system,
 ///
 /// A default link that matches a URL and opens it in the system opener always
 /// exists. This can be disabled using `link-url`.
-///
-/// TODO: This can't currently be set!
 link: RepeatableLink = .{},
 
 /// Enable URL matching. URLs are matched on hover with control (Linux) or
@@ -3852,8 +3850,9 @@ pub fn default(alloc_gpa: Allocator) Allocator.Error!Config {
     // Add our default link for URL detection
     try result.link.links.append(alloc, .{
         .regex = url.regex,
-        .action = .{ .open = {} },
+        .action = .{ .open = null },
         .highlight = .{ .hover_mods = inputpkg.ctrlOrSuper(.{}) },
+        .built_in = true,
     });
 
     return result;
@@ -3957,6 +3956,98 @@ test "handle bom in config files" {
             cfg.@"abnormal-command-exit-runtime",
         );
     }
+}
+
+test "loadReader preserves link target" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const data =
+        \\link = match:(?<file>/[^\\s:]+):(?<line>\\d+)(?::(?<col>\\d+))?,action:open,target:https://example.com/static-link-test
+    ;
+    var reader: std.Io.Reader = .fixed(data);
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+
+    try cfg.loadReader(
+        alloc,
+        &reader,
+        "/tmp/test-config.ghostty",
+    );
+    try cfg.finalize();
+
+    try testing.expectEqual(@as(usize, 2), cfg.link.links.items.len);
+    try testing.expectEqualStrings(
+        "(?<file>/[^\\\\s:]+):(?<line>\\\\d+)(?::(?<col>\\\\d+))?",
+        cfg.link.links.items[0].regex,
+    );
+    try testing.expect(cfg.link.links.items[0].action == .open);
+    try testing.expectEqualStrings(
+        "https://example.com/static-link-test",
+        cfg.link.links.items[0].action.open.?,
+    );
+}
+
+test "config-file CLI replay preserves link target" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var file = try tmp.dir.createFile("config.ghostty", .{});
+        defer file.close();
+        var buf: [512]u8 = undefined;
+        var writer = file.writer(&buf);
+        try writer.interface.writeAll(
+            \\link = match:(?<file>/[^\\s:]+):(?<line>\\d+)(?::(?<col>\\d+))?,action:open,target:https://example.com/static-link-test
+        );
+        try writer.interface.flush();
+    }
+
+    const path = try tmp.dir.realpathAlloc(alloc, "config.ghostty");
+    defer alloc.free(path);
+    const arg = try std.fmt.allocPrint(alloc, "--config-file={s}", .{path});
+    defer alloc.free(arg);
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+
+    cfg.@"config-default-files" = true;
+    const replay_len_start = cfg._replay_steps.items.len;
+    var it: TestIterator = .{
+        .data = &.{
+            "--config-default-files=false",
+            arg,
+        },
+    };
+    try cfg.loadIter(alloc, &it);
+
+    if (!cfg.@"config-default-files") {
+        const replay_len_end = cfg._replay_steps.items.len;
+        var new_config = try cfg.cloneEmpty(alloc);
+        errdefer new_config.deinit();
+        var replay_it = Replay.iterator(
+            cfg._replay_steps.items[replay_len_start..replay_len_end],
+            &new_config,
+        );
+        try new_config.loadIter(alloc, &replay_it);
+        cfg.deinit();
+        cfg = new_config;
+    }
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try cfg.expandPaths(try std.fs.cwd().realpath(".", &cwd_buf));
+    try cfg.loadRecursiveFiles(alloc);
+    try cfg.finalize();
+
+    try testing.expectEqual(@as(usize, 2), cfg.link.links.items.len);
+    try testing.expect(cfg.link.links.items[0].action == .open);
+    try testing.expectEqualStrings(
+        "https://example.com/static-link-test",
+        cfg.link.links.items[0].action.open.?,
+    );
 }
 
 pub const OptionalFileAction = enum { loaded, not_found, @"error" };
@@ -4661,9 +4752,25 @@ pub fn finalize(self: *Config) !void {
     if (self.@"window-width" > 0) self.@"window-width" = @max(10, self.@"window-width");
     if (self.@"window-height" > 0) self.@"window-height" = @max(4, self.@"window-height");
 
-    // If URLs are disabled, cut off the first link. The first link is
-    // always the URL matcher.
-    if (!self.@"link-url") self.link.links.items = self.link.links.items[1..];
+    // Move the built-in URL matcher to the end so configured links always
+    // have higher priority.
+    if (self.link.links.items.len > 1 and self.link.links.items[0].built_in) {
+        const default_link = self.link.links.items[0];
+        std.mem.copyForwards(
+            inputpkg.Link,
+            self.link.links.items[0 .. self.link.links.items.len - 1],
+            self.link.links.items[1..],
+        );
+        self.link.links.items[self.link.links.items.len - 1] = default_link;
+    }
+
+    // If URLs are disabled, remove the built-in URL matcher entirely.
+    if (!self.@"link-url" and
+        self.link.links.items.len > 0 and
+        self.link.links.items[self.link.links.items.len - 1].built_in)
+    {
+        self.link.links.items.len -= 1;
+    }
 
     // We warn when the quit-after-last-window-closed-delay is set to a very
     // short value because it can cause Ghostty to quit before the first
@@ -8543,10 +8650,30 @@ pub const RepeatableLink = struct {
     links: std.ArrayListUnmanaged(inputpkg.Link) = .{},
 
     pub fn parseCLI(self: *Self, alloc: Allocator, input_: ?[]const u8) !void {
-        _ = self;
-        _ = alloc;
-        _ = input_;
-        return error.NotImplemented;
+        const input = input_ orelse return error.ValueRequired;
+
+        const Parsed = struct {
+            match: []const u8,
+            action: enum { open },
+            target: ?[]const u8 = null,
+        };
+
+        const parsed = try cli.args.parseAutoStruct(Parsed, alloc, input, null);
+        var link: inputpkg.Link = .{
+            .regex = parsed.match,
+            .action = switch (parsed.action) {
+                .open => .{ .open = parsed.target },
+            },
+            .highlight = .{ .hover_mods = inputpkg.ctrlOrSuper(.{}) },
+        };
+
+        var regex = try link.oniRegex();
+        defer regex.deinit();
+        if (parsed.target) |target| {
+            try inputpkg.Link.validateOpenTargetTemplate(&regex, target);
+        }
+
+        try self.links.append(alloc, link);
     }
 
     /// Deep copy of the struct. Required by Config.
@@ -8581,9 +8708,127 @@ pub const RepeatableLink = struct {
 
     /// Used by Formatter
     pub fn formatEntry(self: Self, formatter: formatterpkg.EntryFormatter) !void {
-        // This currently can't be set so we don't format anything.
-        _ = self;
-        _ = formatter;
+        for (self.links.items) |link| {
+            if (link.built_in) continue;
+            switch (link.action) {
+                .open => |target| {
+                    try formatter.writer.print("{s} = match:{s},action:open", .{
+                        formatter.name,
+                        link.regex,
+                    });
+                    if (target) |v| try formatter.writer.print(",target:{s}", .{v});
+                    try formatter.writer.writeByte('\n');
+                },
+                ._open_osc8 => {},
+            }
+        }
+    }
+
+    test "RepeatableLink parseCLI with target" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var list: RepeatableLink = .{};
+        try list.parseCLI(
+            alloc,
+            "match:(?<file>/[^[:space:]:]+):(?<line>[0-9]+)(?::(?<col>[0-9]+))?,action:open,target:https://example.com/?file={file}&line={line}&col={col}",
+        );
+
+        try testing.expectEqual(@as(usize, 1), list.links.items.len);
+        const link = list.links.items[0];
+        try testing.expectEqualStrings(
+            "(?<file>/[^[:space:]:]+):(?<line>[0-9]+)(?::(?<col>[0-9]+))?",
+            link.regex,
+        );
+        try testing.expect(link.action == .open);
+        try testing.expectEqualStrings(
+            "https://example.com/?file={file}&line={line}&col={col}",
+            link.action.open.?,
+        );
+        try testing.expectEqual(
+            inputpkg.Link.Highlight{ .hover_mods = inputpkg.ctrlOrSuper(.{}) },
+            link.highlight,
+        );
+    }
+
+    test "RepeatableLink parseCLI rejects invalid regex" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var list: RepeatableLink = .{};
+        _ = list.parseCLI(
+            alloc,
+            "match:(?<file>,action:open,target:https://example.com/{file}",
+        ) catch return;
+        return error.TestExpectedError;
+    }
+
+    test "RepeatableLink parseCLI rejects unknown target placeholder" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var list: RepeatableLink = .{};
+        try testing.expectError(
+            error.UnknownCapture,
+            list.parseCLI(
+                alloc,
+                "match:(?<file>/[^[:space:]:]+):(?<line>[0-9]+),action:open,target:https://example.com/?file={path}&line={line}",
+            ),
+        );
+    }
+
+    test "RepeatableLink parseCLI rejects malformed target placeholder" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var list: RepeatableLink = .{};
+        try testing.expectError(
+            error.InvalidPlaceholder,
+            list.parseCLI(
+                alloc,
+                "match:(?<file>/[^[:space:]:]+):(?<line>[0-9]+),action:open,target:https://example.com/?file={file&line={line}",
+            ),
+        );
+    }
+
+    test "RepeatableLink formatEntry handles long target" {
+        const testing = std.testing;
+        var arena = ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        const payload = try alloc.alloc(u8, 5000);
+        defer alloc.free(payload);
+        @memset(payload, 'a');
+
+        const long_target = try std.fmt.allocPrint(
+            alloc,
+            "https://example.com/?file={{file}}&payload={s}",
+            .{payload},
+        );
+        defer alloc.free(long_target);
+
+        var list: RepeatableLink = .{};
+        try list.links.append(alloc, .{
+            .regex = try alloc.dupe(u8, "(?<file>/tmp/demo.txt)"),
+            .action = .{ .open = long_target },
+            .highlight = .{ .hover_mods = inputpkg.ctrlOrSuper(.{}) },
+        });
+
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        try list.formatEntry(formatterpkg.entryFormatter("link", &buf.writer));
+
+        try testing.expect(std.mem.startsWith(u8, buf.written(), "link = match:(?<file>/tmp/demo.txt),action:open,target:https://example.com/?file={file}&payload="));
+        try testing.expect(buf.written().len > 5000);
     }
 };
 
@@ -9603,6 +9848,53 @@ pub const LinuxCgroup = enum {
     always,
     @"single-instance",
 };
+
+test "finalize moves configured links ahead of built-in matcher" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+
+    try cfg.link.parseCLI(
+        cfg._arena.?.allocator(),
+        "match:(?<file>/tmp/demo.txt):(?<line>[0-9]+),action:open,target:https://example.com/{line}",
+    );
+    try cfg.finalize();
+
+    try testing.expectEqual(@as(usize, 2), cfg.link.links.items.len);
+    try testing.expectEqualStrings(
+        "(?<file>/tmp/demo.txt):(?<line>[0-9]+)",
+        cfg.link.links.items[0].regex,
+    );
+    try testing.expect(cfg.link.links.items[0].action == .open);
+    try testing.expectEqualStrings(
+        "https://example.com/{line}",
+        cfg.link.links.items[0].action.open.?,
+    );
+    try testing.expect(cfg.link.links.items[1].built_in);
+}
+
+test "finalize preserves user-defined links that match built-in defaults" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+
+    try cfg.link.links.append(cfg._arena.?.allocator(), .{
+        .regex = try cfg._arena.?.allocator().dupe(u8, url.regex),
+        .action = .{ .open = null },
+        .highlight = .{ .hover_mods = inputpkg.ctrlOrSuper(.{}) },
+    });
+
+    cfg.@"link-url" = false;
+    try cfg.finalize();
+
+    try testing.expectEqual(@as(usize, 1), cfg.link.links.items.len);
+    try testing.expect(!cfg.link.links.items[0].built_in);
+    try testing.expectEqualStrings(url.regex, cfg.link.links.items[0].regex);
+}
 
 /// See async-backend
 pub const AsyncBackend = enum {

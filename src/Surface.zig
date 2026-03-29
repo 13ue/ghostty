@@ -339,10 +339,20 @@ const DerivedConfig = struct {
     key_remaps: input.KeyRemapSet,
 
     const Link = struct {
+        pattern: []const u8,
         regex: oni.Regex,
         action: input.Link.Action,
         highlight: input.Link.Highlight,
     };
+
+    fn cloneLinkAction(alloc: Allocator, action: input.Link.Action) !input.Link.Action {
+        return switch (action) {
+            .open => |target| .{
+                .open = if (target) |v| try alloc.dupe(u8, v) else null,
+            },
+            ._open_osc8 => .{ ._open_osc8 = {} },
+        };
+    }
 
     pub fn init(alloc_gpa: Allocator, config: *const configpkg.Config) !DerivedConfig {
         var arena = ArenaAllocator.init(alloc_gpa);
@@ -357,8 +367,9 @@ const DerivedConfig = struct {
                 var regex = try link.oniRegex();
                 errdefer regex.deinit();
                 try links.append(alloc, .{
+                    .pattern = try alloc.dupe(u8, link.regex),
                     .regex = regex,
-                    .action = link.action,
+                    .action = try cloneLinkAction(alloc, link.action),
                     .highlight = link.highlight,
                 });
             }
@@ -1582,10 +1593,10 @@ fn mouseRefreshLinks(
             }
         }
 
-        const link = (try self.linkAtPos(pos)) orelse break :link .{ null, false };
+        const link = (try self.linkAtPos(alloc, pos)) orelse break :link .{ null, false };
         switch (link.action) {
             .open => {
-                const str = try self.io.terminal.screens.active.selectionString(alloc, .{
+                const str = (try self.linkOpenTarget(alloc, link)) orelse try self.io.terminal.screens.active.selectionString(alloc, .{
                     .sel = link.selection,
                     .trim = false,
                 });
@@ -3950,10 +3961,7 @@ pub fn mouseButtonCallback(
             2 => {
                 const sel_ = sel: {
                     // Try link detection without requiring modifier keys
-                    if (self.linkAtPin(
-                        pin.*,
-                        null,
-                    )) |result_| {
+                    if (self.linkAtPin(pin.*, null)) |result_| {
                         if (result_) |result| {
                             break :sel result.selection;
                         }
@@ -4036,7 +4044,7 @@ pub fn mouseButtonCallback(
 
                 // If there is a link at this position, we want to
                 // select the link. Otherwise, select the word.
-                if (try self.linkAtPos(pos)) |link| {
+                if (try self.linkAtPos(self.alloc, pos)) |link| {
                     try self.setSelection(link.selection);
                 } else {
                     const sel = screen.selectWord(
@@ -4219,6 +4227,7 @@ fn maybePromptClick(self: *Surface) !bool {
 }
 
 const Link = struct {
+    regex: ?[]const u8 = null,
     action: input.Link.Action,
     selection: terminal.Selection,
 };
@@ -4228,6 +4237,7 @@ const Link = struct {
 /// Requires the renderer mutex is held.
 fn linkAtPos(
     self: *Surface,
+    alloc: Allocator,
     pos: apprt.CursorPos,
 ) !?Link {
     // Convert our cursor position to a screen point.
@@ -4254,6 +4264,7 @@ fn linkAtPos(
     }
 
     // Fall back to configured links
+    _ = alloc;
     return try self.linkAtPin(mouse_pin, mouse_mods);
 }
 
@@ -4299,6 +4310,7 @@ fn linkAtPin(
             const sel = match.selection();
             if (!sel.contains(screen, mouse_pin)) continue;
             return .{
+                .regex = link.pattern,
                 .action = link.action,
                 .selection = sel,
             };
@@ -4332,20 +4344,25 @@ fn mouseModsWithCapture(self: *Surface, mods: input.Mods) input.Mods {
 ///
 /// Requires the renderer state mutex is held.
 fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
-    const link = try self.linkAtPos(pos) orelse return false;
+    const link = try self.linkAtPos(self.alloc, pos) orelse return false;
     switch (link.action) {
         .open => {
-            const str = try self.io.terminal.screens.active.selectionString(self.alloc, .{
-                .sel = link.selection,
-                .trim = false,
-            });
-            defer self.alloc.free(str);
+            if (try self.linkOpenTarget(self.alloc, link)) |expanded| {
+                defer self.alloc.free(expanded);
+                try self.openUrl(.{ .kind = .unknown, .url = expanded });
+            } else {
+                const str = try self.io.terminal.screens.active.selectionString(self.alloc, .{
+                    .sel = link.selection,
+                    .trim = false,
+                });
+                defer self.alloc.free(str);
 
-            const resolved_path = try self.resolvePathForOpening(str);
-            defer if (resolved_path) |p| self.alloc.free(p);
+                const resolved_path = try self.resolvePathForOpening(str);
+                defer if (resolved_path) |p| self.alloc.free(p);
 
-            const url_to_open = resolved_path orelse str;
-            try self.openUrl(.{ .kind = .unknown, .url = url_to_open });
+                const url_to_open = resolved_path orelse str;
+                try self.openUrl(.{ .kind = .unknown, .url = url_to_open });
+            }
         },
 
         ._open_osc8 => {
@@ -5200,37 +5217,43 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             self.renderer_state.mutex.lock();
             defer self.renderer_state.mutex.unlock();
-            if (try self.linkAtPos(pos)) |link_info| {
-                const url_text = switch (link_info.action) {
-                    .open => url_text: {
+            if (try self.linkAtPos(self.alloc, pos)) |link_info| {
+                const url_text, const owned = switch (link_info.action) {
+                    .open => open: {
+                        if (try self.linkOpenTarget(self.alloc, link_info)) |expanded| {
+                            break :open .{ expanded, true };
+                        }
+
                         // For regex links, get the text from selection
-                        break :url_text (self.io.terminal.screens.active.selectionString(self.alloc, .{
+                        const selected = (self.io.terminal.screens.active.selectionString(self.alloc, .{
                             .sel = link_info.selection,
                             .trim = self.config.clipboard_trim_trailing_spaces,
                         })) catch |err| {
                             log.err("error reading url string err={}", .{err});
                             return false;
                         };
+                        break :open .{ selected, true };
                     },
 
-                    ._open_osc8 => url_text: {
+                    ._open_osc8 => osc8: {
                         // For OSC8 links, get the URI directly from hyperlink data
                         const uri = self.osc8URI(link_info.selection.start()) orelse {
                             log.warn("failed to get URI for OSC8 hyperlink", .{});
                             return false;
                         };
-                        break :url_text try self.alloc.dupeZ(u8, uri);
+                        break :osc8 .{ try self.alloc.dupeZ(u8, uri), true };
                     },
                 };
-                defer self.alloc.free(url_text);
-
                 self.rt_surface.setClipboard(.standard, &.{.{
                     .mime = "text/plain",
                     .data = url_text,
                 }}, false) catch |err| {
+                    if (owned) self.alloc.free(url_text);
                     log.err("error copying url to clipboard err={}", .{err});
                     return false;
                 };
+
+                if (owned) self.alloc.free(url_text);
 
                 return true;
             }
@@ -5950,6 +5973,42 @@ fn writeScreenFile(
             path,
         ), .unlocked),
     }
+}
+
+fn linkOpenTarget(
+    self: *Surface,
+    alloc: Allocator,
+    link: Link,
+) !?[:0]const u8 {
+    const template = switch (link.action) {
+        .open => |target| target orelse return null,
+        ._open_osc8 => return null,
+    };
+    const regex_src = link.regex orelse return null;
+
+    const selected = try self.io.terminal.screens.active.selectionString(alloc, .{
+        .sel = link.selection,
+        .trim = false,
+    });
+    defer alloc.free(selected);
+
+    var regex = try (input.Link{
+        .regex = regex_src,
+        .action = link.action,
+        .highlight = .{ .hover = {} },
+    }).oniRegex();
+    defer regex.deinit();
+
+    var region = try regex.search(selected, .{});
+    defer region.deinit();
+
+    return try input.Link.expandOpenTarget(
+        alloc,
+        &regex,
+        &region,
+        selected,
+        template,
+    );
 }
 
 /// Call this to complete a clipboard request sent to apprt. This should
